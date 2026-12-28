@@ -128,6 +128,7 @@ def handle_client(sock):
                 if group is not None:
                     send_to_group(code, {"type": "system",
                                          "text": username + " joined " + group["name"]})
+                    send(sock, {"type": "joined", "code": code, "name": group["name"]})
                 else:
                     send(sock, {"type": "system", "text": "Invalid group code"})
 
@@ -180,6 +181,7 @@ def handle_client(sock):
                 out = {"type": "file", "from": username,
                        "filename": message["filename"], "data": message["data"]}
                 if "to" in message:
+                    out["to"] = message["to"]
                     with lock:
                         target = clients.get(message["to"])
                     if target is not None:
@@ -221,6 +223,13 @@ def handle_client(sock):
                     target = clients.get(message["to"])
                 if target is not None:
                     send(target, {"type": "call_rejected", "from": username})
+
+            # Optional lifecycle notice; clients that predate this GUI can ignore it.
+            elif kind == "hangup":
+                with lock:
+                    target = clients.get(message["to"])
+                if target is not None:
+                    send(target, {"type": "call_ended", "from": username})
 
     except (OSError, ValueError):
         pass

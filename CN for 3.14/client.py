@@ -31,11 +31,16 @@ VIDEO_ANSWER_PORT = 7002
 
 # When someone calls us, we remember their details here so /accept can use them.
 incoming_call = None   # becomes {"from":..., "ip":..., "port":..., "mode":...}
+active_call_process = None
+active_call_peer = None
+call_process_lock = threading.Lock()
+send_lock = threading.Lock()
 
 
 def send(sock, message_dict):
     text = json.dumps(message_dict) + "\n"
-    sock.sendall(text.encode("utf-8"))
+    with send_lock:
+        sock.sendall(text.encode("utf-8"))
 
 
 # ---- File sharing (Member 3) ----
@@ -64,7 +69,8 @@ def save_file(message):
 
 
 # ---- Calling (Member 4) ----
-def start_call(mode, my_port, other_ip, other_port):
+def start_call(sock, mode, my_port, other_ip, other_port, peer):
+    global active_call_process, active_call_peer
     # Pick the right program: call.py for voice, video_call.py for video.
     if mode == "video":
         script = "video_call.py"
@@ -76,11 +82,54 @@ def start_call(mode, my_port, other_ip, other_port):
                  str(my_port), other_ip, str(other_port)]
     if os.name == "nt":
         # On Windows, open the call in its own window so you can keep chatting.
-        subprocess.Popen(arguments, cwd=str(script_path.parent),
-                         creationflags=subprocess.CREATE_NEW_CONSOLE)
+        process = subprocess.Popen(arguments, cwd=str(script_path.parent),
+                                   creationflags=subprocess.CREATE_NEW_CONSOLE)
     else:
-        subprocess.Popen(arguments, cwd=str(script_path.parent))
+        process = subprocess.Popen(arguments, cwd=str(script_path.parent))
+
+    with call_process_lock:
+        active_call_process = process
+        active_call_peer = peer
+
+    def watch_process():
+        global active_call_process, active_call_peer
+        process.wait()
+        with call_process_lock:
+            was_current = active_call_process is process
+            current_peer = active_call_peer if was_current else None
+            if was_current:
+                active_call_process = None
+                active_call_peer = None
+        if was_current and current_peer:
+            try:
+                send(sock, {"type": "hangup", "to": current_peer})
+            except OSError:
+                pass
+
+    threading.Thread(target=watch_process, daemon=True).start()
     print("* " + mode + " call started (a call window opened).")
+
+
+def stop_call_process(sock=None, notify_peer=False):
+    global active_call_process, active_call_peer
+    with call_process_lock:
+        process = active_call_process
+        peer = active_call_peer
+        active_call_process = None
+        active_call_peer = None
+
+    if notify_peer and sock is not None and peer:
+        try:
+            send(sock, {"type": "hangup", "to": peer})
+        except OSError:
+            pass
+    if process is not None and process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
 
 
 def receive_loop(sock, username, login_done, login_status,pending_messages):
@@ -144,13 +193,18 @@ def receive_loop(sock, username, login_done, login_status,pending_messages):
         elif kind == "call_accepted":
             print("* " + message["from"] + " accepted your call.")
             if message["mode"] == "video":
-                start_call("video", VIDEO_CALLER_PORT, message["ip"], message["port"])
+                start_call(sock, "video", VIDEO_CALLER_PORT, message["ip"],
+                           message["port"], message["from"])
             else:
-                start_call("voice", VOICE_CALLER_PORT, message["ip"], message["port"])
+                start_call(sock, "voice", VOICE_CALLER_PORT, message["ip"],
+                           message["port"], message["from"])
 
         # The person we called said no.
         elif kind == "call_rejected":
             print("* " + message["from"] + " rejected your call.")
+        elif kind == "call_ended":
+            print("* " + message["from"] + " ended the call.")
+            stop_call_process(notify_peer=False)
 
 
 def main():
@@ -268,8 +322,9 @@ def main():
                             "port": my_port,
                             "mode": incoming_call["mode"]})
                 # Start the call with the caller's IP and port.
-                start_call(incoming_call["mode"], my_port,
-                           incoming_call["ip"], incoming_call["port"])
+                start_call(sock, incoming_call["mode"], my_port,
+                           incoming_call["ip"], incoming_call["port"],
+                           incoming_call["from"])
                 incoming_call = None
 
         # ---- Decline a call ----
@@ -284,6 +339,7 @@ def main():
         else:
             print("Unknown command.")
 
+    stop_call_process(sock, notify_peer=True)
     sock.close()
 
 

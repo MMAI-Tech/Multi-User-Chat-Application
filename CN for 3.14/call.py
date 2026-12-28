@@ -24,8 +24,10 @@ RATE = 44100
 
 def voice_call(my_port, other_ip, other_port):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    stop_event = threading.Event()
     try:
         sock.bind(("0.0.0.0", my_port))
+        sock.settimeout(0.5)
         input_stream = sd.RawInputStream(
             samplerate=RATE, blocksize=CHUNK, channels=CHANNELS,
             dtype="int16")
@@ -36,14 +38,24 @@ def voice_call(my_port, other_ip, other_port):
         output_stream.start()
 
         def send_audio():
-            while True:
-                data, _ = input_stream.read(CHUNK)
-                sock.sendto(data, (other_ip, other_port))
+            while not stop_event.is_set():
+                try:
+                    data, _ = input_stream.read(CHUNK)
+                    sock.sendto(data, (other_ip, other_port))
+                except (OSError, sd.PortAudioError):
+                    if not stop_event.is_set():
+                        raise
 
         def receive_audio():
-            while True:
-                data, _ = sock.recvfrom(CHUNK * 4)
-                output_stream.write(data)
+            while not stop_event.is_set():
+                try:
+                    data, _ = sock.recvfrom(CHUNK * 4)
+                    output_stream.write(data)
+                except socket.timeout:
+                    continue
+                except (OSError, sd.PortAudioError):
+                    if not stop_event.is_set():
+                        raise
 
         t1 = threading.Thread(target=send_audio, daemon=True)
         t1.start()
@@ -53,6 +65,7 @@ def voice_call(my_port, other_ip, other_port):
         print("Call connected. Press Enter to hang up.")
         input()
     finally:
+        stop_event.set()
         if "input_stream" in locals():
             input_stream.stop()
             input_stream.close()

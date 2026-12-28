@@ -28,7 +28,18 @@ def video_call(my_port, other_ip, other_port):
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind(("0.0.0.0", my_port))
+    sock.settimeout(0.5)
     camera = cv2.VideoCapture(0)      # 0 means the default camera
+
+    def watch_for_stop():
+        if not sys.stdin:
+            return
+        while running[0]:
+            if sys.stdin.readline().strip().lower() in ("q", "quit", "stop"):
+                running[0] = False
+                return
+
+    threading.Thread(target=watch_for_stop, daemon=True).start()
 
     # Send my camera picture out.
     def send_video():
@@ -48,18 +59,24 @@ def video_call(my_port, other_ip, other_port):
     thread.start()
 
     # Receive frames and show them (must run in the main thread).
-    while running[0]:
-        data, address = sock.recvfrom(MAX_UDP)
-        picture_array = np.frombuffer(data, dtype=np.uint8)
-        frame = cv2.imdecode(picture_array, cv2.IMREAD_COLOR)
-        if frame is not None:
-            cv2.imshow("Video call - press q to quit", frame)
-        if cv2.waitKey(1) & 0xFF == ord("q"):
-            running[0] = False
-
-    camera.release()
-    cv2.destroyAllWindows()
-    sock.close()
+    try:
+        while running[0]:
+            try:
+                data, address = sock.recvfrom(MAX_UDP)
+            except socket.timeout:
+                data = None
+            if data is not None:
+                picture_array = np.frombuffer(data, dtype=np.uint8)
+                frame = cv2.imdecode(picture_array, cv2.IMREAD_COLOR)
+                if frame is not None:
+                    cv2.imshow("Video call - press q to quit", frame)
+            if cv2.waitKey(1) & 0xFF == ord("q"):
+                running[0] = False
+    finally:
+        running[0] = False
+        camera.release()
+        cv2.destroyAllWindows()
+        sock.close()
 
 
 if __name__ == "__main__":
