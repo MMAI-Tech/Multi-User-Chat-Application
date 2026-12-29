@@ -1,0 +1,6 @@
+# Required only for the optional hardware-backed voice-call client.
+sounddevice>=0.4.6
+
+# Required only for the optional camera/video-call client.
+numpy>=1.24
+opencv-python>=4.8

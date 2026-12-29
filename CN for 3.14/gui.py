@@ -1,10 +1,9 @@
 """Tkinter desktop client for the LAN chat application.
 
-Run this instead of client.py. The chat server protocol remains line-delimited
-JSON; audio and video continue to travel directly between the two clients.
+Run this instead of client.py. Chat and file traffic use framed TCP; audio and
+video continue to travel directly between the two clients over UDP.
 """
 
-import base64
 import json
 import os
 from pathlib import Path
@@ -19,8 +18,18 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter import font as tkfont
 import uuid
 
+from server import (
+    DOWNLOADS_DIR,
+    FileReceiver,
+    PerformanceTelemetry,
+    SERVER_PORT,
+    TELEMETRY_CSV,
+    build_media_command,
+    protocol,
+    send_file as stream_file,
+)
 
-SERVER_PORT = 12345
+
 VOICE_CALLER_PORT = 6001
 VOICE_ANSWER_PORT = 6002
 VIDEO_CALLER_PORT = 7001
@@ -145,7 +154,7 @@ class PillButton(tk.Canvas):
 
 
 def send(sock, message_dict):
-    sock.sendall((json.dumps(message_dict) + "\n").encode("utf-8"))
+    protocol.send_control(sock, message_dict)
 
 
 class ChatApp:
@@ -158,7 +167,9 @@ class ChatApp:
         self.root.protocol("WM_DELETE_WINDOW", self.close)
 
         self.incoming = queue.Queue()
+        self.outgoing = queue.Queue()
         self.send_lock = threading.Lock()
+        self.telemetry = PerformanceTelemetry("gui-chat")
         self.sock = None
         self.username = ""
         self.server_ip = ""
@@ -168,6 +179,7 @@ class ChatApp:
         self.direct_users = []
         self.conversations = {}
         self.pending_messages = {}
+        self.transfer_names = {}
         self.selected_key = None
         self.active_call = None
         self.call_window = None
@@ -176,6 +188,9 @@ class ChatApp:
         self.call_accept_button = None
         self.call_end_button = None
         self.connection_status = tk.StringVar(value="Connect to a server to get started")
+        self.transfer_status = tk.StringVar(value="")
+        self.telemetry_status = tk.StringVar(value="RTT — · throughput — · UDP loss —")
+        self._closed = False
         self.message_font = tkfont.Font(root=self.root, family="Segoe UI", size=10)
         self.message_heading_font = tkfont.Font(
             root=self.root, family="Segoe UI Semibold", size=8,
@@ -211,6 +226,11 @@ class ChatApp:
         style.configure(
             "TEntry", padding=10, fieldbackground="#10182a",
             foreground=TEXT, insertcolor=TEXT, borderwidth=0,
+        )
+        style.configure(
+            "File.Horizontal.TProgressbar", troughcolor=CHAT_BG,
+            background=ACCENT, bordercolor=CHAT_BG,
+            lightcolor=ACCENT, darkcolor=ACCENT,
         )
 
     def _clear_root(self):
@@ -288,7 +308,10 @@ class ChatApp:
             sock.settimeout(None)
             with self.send_lock:
                 self.sock = sock
-                send(sock, {"type": "login", "username": username})
+                protocol.send_control(sock, {"type": "login", "username": username})
+            threading.Thread(
+                target=self._send_worker, args=(sock,), daemon=True,
+            ).start()
             threading.Thread(target=self._listen, args=(sock,), daemon=True).start()
         except OSError as exc:
             if "sock" in locals():
@@ -297,29 +320,69 @@ class ChatApp:
             self.incoming.put({"type": "_connect_error", "text": str(exc)})
 
     def _listen(self, sock):
+        receiver = FileReceiver(folder=DOWNLOADS_DIR, progress=self._file_receive_progress)
         try:
-            stream = sock.makefile("r", encoding="utf-8")
-            for line in stream:
-                if line.strip():
-                    self.incoming.put(json.loads(line))
-        except (OSError, ValueError) as exc:
+            while True:
+                frame = protocol.recv_frame(sock)
+                if frame.frame_type == protocol.FILE_METADATA:
+                    details = receiver.start(frame)
+                    self.incoming.put({"type": "_file_receive_started", **details})
+                elif frame.frame_type == protocol.FILE_CHUNK:
+                    receiver.add_chunk(frame)
+                elif frame.frame_type == protocol.FILE_COMPLETE:
+                    self.incoming.put({
+                        "type": "_file_received", **receiver.complete(frame),
+                    })
+                elif frame.frame_type in (
+                        protocol.CONTROL, protocol.ACTIVE_CLIENT_LIST,
+                        protocol.GROUP_MESSAGE, protocol.PRIVATE_MESSAGE):
+                    message = protocol.decode_control(frame)
+                    if message.get("type") == "transfer_failed":
+                        receiver.abort(message.get("transfer_id"))
+                    self.incoming.put(message)
+                else:
+                    raise protocol.ProtocolError("Unsupported server frame type.")
+        except (OSError, EOFError, ValueError) as exc:
             self.incoming.put({"type": "_connection_lost", "text": str(exc)})
         finally:
-            self.incoming.put({"type": "_connection_lost", "text": "Server connection closed."})
+            receiver.close()
+            if not self._closed:
+                self.incoming.put({
+                    "type": "_connection_lost", "text": "Server connection closed.",
+                })
+
+    def _file_receive_progress(self, transfer_id, received, total):
+        self.incoming.put({
+            "type": "_file_receive_progress",
+            "transfer_id": transfer_id,
+            "received": received,
+            "total": total,
+        })
+
+    def _send_worker(self, sock):
+        while not self._closed and sock is self.sock:
+            message = self.outgoing.get()
+            if message is None:
+                return
+            try:
+                with self.send_lock:
+                    protocol.send_control(sock, message)
+            except OSError as exc:
+                self.incoming.put({"type": "_connection_lost", "text": str(exc)})
+                return
 
     def _wire_send(self, message):
         if self.sock is None:
             raise OSError("Not connected to a chat server.")
         with self.send_lock:
-            send(self.sock, message)
+            protocol.send_control(self.sock, message)
 
     def send_message(self, message):
-        try:
-            self._wire_send(message)
-            return True
-        except OSError as exc:
-            self.connection_status.set("Could not send: " + str(exc))
+        if self.sock is None or self._closed:
+            self.connection_status.set("Not connected to a chat server.")
             return False
+        self.outgoing.put(message)
+        return True
 
     def show_chat(self):
         self._clear_root()
@@ -380,7 +443,7 @@ class ChatApp:
 
         online_heading = tk.Frame(sidebar, bg=PANEL, padx=16)
         online_heading.pack(fill="x", pady=(17, 5))
-        tk.Label(online_heading, text="PEOPLE ONLINE", bg=PANEL, fg=MUTED,
+        tk.Label(online_heading, text="CLIENTS ONLINE", bg=PANEL, fg=MUTED,
                  font=("Segoe UI Semibold", 9)).pack(side="left")
         self.online_count = tk.Label(
             online_heading, text="0", bg=PANEL, fg=ACCENT, font=("Segoe UI Semibold", 9),
@@ -479,6 +542,15 @@ class ChatApp:
         footer.pack(fill="x", pady=(0, 9))
         tk.Label(footer, textvariable=self.connection_status, bg=CHAT_BG, fg=MUTED,
                  font=("Segoe UI", 8)).pack(side="left")
+        self.file_progressbar = ttk.Progressbar(
+            footer, orient="horizontal", length=105, mode="determinate", maximum=100,
+            style="File.Horizontal.TProgressbar",
+        )
+        self.file_progressbar.pack(side="left", padx=(12, 5))
+        tk.Label(footer, textvariable=self.transfer_status, bg=CHAT_BG, fg=MUTED,
+                 font=("Segoe UI", 8)).pack(side="left")
+        tk.Label(footer, textvariable=self.telemetry_status, bg=CHAT_BG, fg=MUTED,
+                 font=("Segoe UI", 8)).pack(side="left", padx=(12, 0))
         tk.Label(footer, text="Enter to send  ·  Shift+Enter for a new line",
                  bg=CHAT_BG, fg="#7e8ba6", font=("Segoe UI", 8)).pack(side="right")
 
@@ -550,7 +622,7 @@ class ChatApp:
         names = [name for name in self.online_users if name != self.username]
         for name in names:
             self.online_list.insert("end", "●  " + name)
-        self.online_count.configure(text=str(len(names)))
+        self.online_count.configure(text=str(len(self.online_users)))
 
     def _select_group(self, event=None):
         selection = self.group_list.curselection()
@@ -747,12 +819,16 @@ class ChatApp:
             return
 
         message_id = message["message_id"]
+        self.pending_messages[message_id] = (
+            time.perf_counter(), len(text.encode("utf-8")),
+        )
         if self.send_message(message):
-            self.pending_messages[message_id] = time.perf_counter()
             if key.startswith("direct:"):
                 self._append_conversation(key, "message", self.username, text)
             self.message_entry.delete("1.0", "end")
             self.message_entry.focus_set()
+        else:
+            self.pending_messages.pop(message_id, None)
 
     def send_file(self):
         key = self.selected_key or ""
@@ -762,45 +838,59 @@ class ChatApp:
         path = filedialog.askopenfilename(parent=self.root)
         if not path:
             return
-        try:
-            raw_bytes = Path(path).read_bytes()
-        except OSError as exc:
-            self.connection_status.set("Could not read file: " + str(exc))
-            return
-        message = {
-            "type": "file",
-            "filename": os.path.basename(path),
-            "data": base64.b64encode(raw_bytes).decode("ascii"),
-        }
         if key.startswith("group:"):
-            message["code"] = key.split(":", 1)[1]
+            destination = {"code": key.split(":", 1)[1]}
         else:
-            message["to"] = key.split(":", 1)[1]
-        if self.send_message(message):
-            self._append_conversation(key, "system", "", "You shared " + os.path.basename(path))
+            destination = {"to": key.split(":", 1)[1]}
+        self.transfer_status.set("Preparing " + Path(path).name + "…")
+        self.file_progressbar.configure(value=0)
+        threading.Thread(
+            target=self._send_file_worker,
+            args=(path, key, destination),
+            daemon=True,
+        ).start()
 
-    def _save_file(self, message):
-        filename = str(message.get("filename", "download")).replace("\\", "/").split("/")[-1]
-        if not filename or filename in (".", ".."):
-            filename = "download"
-        folder = Path("downloads")
-        folder.mkdir(exist_ok=True)
-        path = folder / filename
-        if path.exists():
-            path = folder / (path.stem + "-" + time.strftime("%Y%m%d-%H%M%S") + path.suffix)
-        path.write_bytes(base64.b64decode(message["data"]))
+    def _send_file_worker(self, path, conversation_key, destination):
+        filename = Path(path).name
+        last_update = [0.0]
 
-        key = None
-        if message.get("code"):
-            key = "group:" + message["code"]
-        elif message.get("to"):
-            key = "direct:" + message["from"]
-        elif self.selected_key and self.selected_key.startswith("group:"):
-            key = self.selected_key
-        if key:
-            self._append_conversation(key, "system", "", message["from"] +
-                                      " shared " + filename + " · saved to downloads")
-        self.connection_status.set("Received " + filename + " · saved to downloads.")
+        def report_progress(sent, total):
+            now = time.monotonic()
+            if sent == total or now - last_update[0] >= 0.1:
+                last_update[0] = now
+                self.incoming.put({
+                    "type": "_file_send_progress", "filename": filename,
+                    "sent": sent, "total": total,
+                })
+
+        try:
+            result = stream_file(
+                self.sock, path, self.send_lock, destination, report_progress,
+            )
+            self.telemetry.record_payload(
+                result["size"], duration_seconds=result["elapsed_seconds"],
+            )
+            self.incoming.put({
+                "type": "_file_send_complete", "filename": result["filename"],
+                "size": result["size"], "conversation_key": conversation_key,
+            })
+        except (OSError, ValueError) as exc:
+            self.incoming.put({
+                "type": "_file_send_error", "filename": filename, "text": str(exc),
+            })
+
+    def _refresh_telemetry_status(self):
+        values = self.telemetry.snapshot()
+        rtt = values["average_rtt_ms"]
+        throughput = values["throughput_kbps"]
+        loss = values["udp_packet_loss_percent"]
+        self.telemetry_status.set(
+            "RTT {} · throughput {} · UDP loss {}".format(
+                "{:.1f} ms".format(rtt) if rtt is not None else "—",
+                "{:.1f} kbps".format(throughput) if throughput is not None else "—",
+                "{:.1f}%".format(loss) if loss is not None else "—",
+            )
+        )
 
     def start_outgoing_call(self, mode):
         if self.active_call is not None:
@@ -814,7 +904,7 @@ class ChatApp:
         port = VIDEO_CALLER_PORT if mode == "video" else VOICE_CALLER_PORT
         self.active_call = {
             "peer": peer, "mode": mode, "state": "calling",
-            "process": None, "outgoing": True,
+            "process": None, "outgoing": True, "accepted": False,
         }
         if not self.send_message({"type": "call", "to": peer, "port": port, "mode": mode}):
             self.active_call = None
@@ -836,6 +926,7 @@ class ChatApp:
             "peer": message["from"], "mode": message.get("mode", "voice"),
             "state": "incoming", "process": None, "outgoing": False,
             "ip": message["ip"], "port": message["port"],
+            "accepted": False, "accept_pending": False,
         }
         self._open_call_window()
         self._render_call_window(
@@ -899,8 +990,8 @@ class ChatApp:
             self.call_accept_button.pack(side="left", fill="x", expand=True, padx=(0, 8))
             self.call_end_button.set_text("Decline")
             self.call_end_button.pack(side="left", fill="x", expand=True)
-        elif call and call["state"] in ("calling", "active"):
-            self.call_end_button.set_text("Cancel call" if call["state"] == "calling"
+        elif call and call["state"] in ("calling", "starting", "active"):
+            self.call_end_button.set_text("Cancel call" if call["state"] in ("calling", "starting")
                                           else "End call")
             self.call_end_button.pack(fill="x")
 
@@ -909,20 +1000,27 @@ class ChatApp:
         if not call or call["state"] != "incoming":
             return
         my_port = VIDEO_ANSWER_PORT if call["mode"] == "video" else VOICE_ANSWER_PORT
-        if not self.send_message({
-            "type": "accept", "to": call["peer"], "port": my_port, "mode": call["mode"],
-        }):
-            return
+        call["state"] = "starting"
+        call["accept_pending"] = True
+        call["accept_port"] = my_port
+        self._render_call_window("Starting " + call["mode"] + " call", "Preparing media devices.")
         self._start_media(call, my_port, call["ip"], call["port"])
 
     def _start_media(self, call, my_port, other_ip, other_port):
-        script = "video_call.py" if call["mode"] == "video" else "call.py"
-        script_path = Path(__file__).with_name(script)
-        args = [sys.executable, str(script_path), str(my_port), other_ip, str(other_port)]
+        try:
+            args = build_media_command(
+                call["mode"], my_port, other_ip, other_port,
+            )
+        except ValueError as exc:
+            self.connection_status.set("Could not start call: " + str(exc))
+            call["error"] = str(exc)
+            self._end_call("Invalid call setup.", notify=True)
+            return
+        script_path = Path(args[1])
         try:
             options = {
                 "cwd": str(script_path.parent), "stdin": subprocess.PIPE,
-                "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+                "stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL,
                 "text": True,
             }
             if os.name == "nt":
@@ -930,19 +1028,35 @@ class ChatApp:
             process = subprocess.Popen(args, **options)
         except OSError as exc:
             self.connection_status.set("Could not start " + call["mode"] + " call: " + str(exc))
-            self._render_call_window("Call could not start", str(exc))
-            call["state"] = "ended"
-            self.send_message({"type": "hangup", "to": call["peer"]})
-            self.active_call = None
-            self.root.after(2500, self._close_call_window)
+            call["error"] = str(exc)
+            self._end_call("Call could not start: " + str(exc), notify=True)
             return
 
         call["process"] = process
-        call["state"] = "active"
-        self._render_call_window("In a " + call["mode"] + " call", "Connected with " + call["peer"])
+        call["state"] = "starting"
+        self._render_call_window(
+            "Starting " + call["mode"] + " call", "Waiting for media devices.",
+        )
         threading.Thread(target=self._watch_call_process, args=(process,), daemon=True).start()
 
     def _watch_call_process(self, process):
+        for raw_line in process.stdout or ():
+            line = raw_line.rstrip("\r\n")
+            if line == "MEDIA_READY":
+                self.incoming.put({
+                    "type": "_call_media_ready", "pid": process.pid,
+                })
+            elif line.startswith("NETPULSE_METRICS "):
+                try:
+                    metrics = json.loads(line[len("NETPULSE_METRICS "):])
+                except json.JSONDecodeError:
+                    continue
+                self.incoming.put({"type": "_call_media_stats", **metrics})
+            elif line.startswith("CALL_ERROR "):
+                self.incoming.put({
+                    "type": "_call_media_error",
+                    "text": line[len("CALL_ERROR "):],
+                })
         return_code = process.wait()
         self.incoming.put({
             "type": "_call_process_exit", "pid": process.pid, "return_code": return_code,
@@ -953,7 +1067,7 @@ class ChatApp:
         if not call:
             self._close_call_window()
             return
-        if call["state"] == "incoming":
+        if call["state"] == "incoming" or call.get("accept_pending"):
             self.send_message({"type": "reject", "to": call["peer"]})
             self._end_call("Call declined.", notify=False)
         else:
@@ -967,7 +1081,8 @@ class ChatApp:
         self.active_call = None
         call["state"] = "ended"
         if notify:
-            self.send_message({"type": "hangup", "to": call["peer"]})
+            signal = "reject" if call.get("accept_pending") else "hangup"
+            self.send_message({"type": signal, "to": call["peer"]})
         process = call.get("process")
         if process is not None and process.poll() is None:
             threading.Thread(target=self._stop_process, args=(process,), daemon=True).start()
@@ -1025,9 +1140,103 @@ class ChatApp:
             call = self.active_call
             if call and call.get("process") and call["process"].pid == message["pid"]:
                 self._end_call(
-                    "The media process stopped (exit code " +
-                    str(message["return_code"]) + ").", notify=True,
+                    call.get("error") or (
+                        "The media process stopped (exit code " +
+                        str(message["return_code"]) + ")."
+                    ), notify=True,
                 )
+        elif kind == "_call_media_ready":
+            call = self.active_call
+            if call and call.get("process") and call["process"].pid == message["pid"] \
+                    and call["state"] == "starting":
+                if call.get("accept_pending"):
+                    if not self.send_message({
+                            "type": "accept", "to": call["peer"],
+                            "port": call["accept_port"], "mode": call["mode"],
+                    }):
+                        self._end_call("Could not send call acceptance.", notify=False)
+                        return
+                    call["accept_pending"] = False
+                call["accepted"] = True
+                call["state"] = "active"
+                self._render_call_window(
+                    "In a " + call["mode"] + " call",
+                    "Connected with " + call["peer"],
+                )
+        elif kind == "_call_media_stats":
+            loss = message.get("udp_packet_loss_percent")
+            if loss is not None:
+                self.telemetry.set_udp_packet_loss(loss)
+            payload_bytes = message.get("payload_bytes", 0)
+            duration = message.get("elapsed_seconds", 0)
+            if payload_bytes and duration:
+                self.telemetry.record_payload(payload_bytes, duration_seconds=duration)
+            self._refresh_telemetry_status()
+        elif kind == "_call_media_error":
+            if self.active_call is not None:
+                self.active_call["error"] = message["text"]
+            self.connection_status.set(message["text"])
+            if self.call_status is not None and self.call_status.winfo_exists():
+                self.call_status.configure(text=message["text"])
+        elif kind == "_file_receive_started":
+            self.transfer_names[message["transfer_id"]] = message["filename"]
+            self.transfer_status.set(
+                "Receiving {} from {}".format(message["filename"], message["from"]),
+            )
+            self.file_progressbar.configure(value=0)
+        elif kind in ("_file_receive_progress", "_file_send_progress"):
+            sent = message.get("sent", message.get("received", 0))
+            total = message.get("total", 0)
+            self.file_progressbar.configure(
+                value=(sent * 100 / total) if total else 100,
+            )
+            filename = message.get("filename") or self.transfer_names.get(
+                message.get("transfer_id"), "file",
+            )
+            self.transfer_status.set(
+                "Transferring {} · {} / {} bytes".format(filename, sent, total),
+            )
+        elif kind == "_file_send_complete":
+            self.file_progressbar.configure(value=100)
+            self.transfer_status.set(
+                "Sent {} ({} bytes)".format(message["filename"], message["size"]),
+            )
+            self._append_conversation(
+                message["conversation_key"], "system", "",
+                "You shared " + message["filename"],
+            )
+            self._refresh_telemetry_status()
+        elif kind == "_file_send_error":
+            self.transfer_status.set("File transfer failed: " + message["text"])
+            self.connection_status.set("Could not send file: " + message["text"])
+        elif kind == "_file_received":
+            transfer_id = message["transfer_id"]
+            self.transfer_names.pop(transfer_id, None)
+            self.file_progressbar.configure(value=100)
+            self.transfer_status.set(
+                "Received {} · saved to downloads".format(message["filename"]),
+            )
+            self.connection_status.set(
+                "Received {} · saved to downloads".format(message["filename"]),
+            )
+            code = message.get("code")
+            if code:
+                key = "group:" + code
+            else:
+                key = "direct:" + message["from"]
+                if message["from"] not in self.direct_users:
+                    self.direct_users.append(message["from"])
+                    self._refresh_direct_list()
+            self._append_conversation(
+                key, "system", "",
+                message["from"] + " shared " + message["filename"] +
+                " · saved to downloads",
+            )
+        elif kind == "transfer_failed":
+            self.transfer_names.pop(message.get("transfer_id"), None)
+            self.transfer_status.set(
+                "File transfer failed: " + message.get("text", "unknown error"),
+            )
         elif kind == "login_failed":
             try:
                 if self.sock:
@@ -1070,6 +1279,7 @@ class ChatApp:
                                        " · invite code " + message["code"])
         elif kind == "users":
             self.online_users = message.get("list", [])
+            self.telemetry.number_of_clients = len(self.online_users)
             self._refresh_online_list()
         elif kind == "msg":
             key = "group:" + message["code"]
@@ -1090,16 +1300,23 @@ class ChatApp:
             })
         elif kind == "ack":
             message_id = message.get("message_id")
-            start_time = self.pending_messages.pop(message_id, None)
-            if start_time is not None:
+            pending = self.pending_messages.pop(message_id, None)
+            if pending is not None:
+                start_time, payload_bytes = pending
                 rtt = (time.perf_counter() - start_time) * 1000
+                self.telemetry.record_rtt(rtt)
+                self.telemetry.record_payload(
+                    payload_bytes, duration_seconds=rtt / 1000,
+                )
                 self.connection_status.set("Message delivered · " + format(rtt, ".1f") + " ms")
-        elif kind == "file":
-            if message.get("from") != self.username:
-                try:
-                    self._save_file(message)
-                except (OSError, ValueError, KeyError) as exc:
-                    self.connection_status.set("Could not save received file: " + str(exc))
+                self._refresh_telemetry_status()
+        elif kind == "delivery_failed":
+            self.pending_messages.pop(message.get("message_id"), None)
+            self.connection_status.set(
+                "Message not delivered: " + message.get("text", "unknown error"),
+            )
+        elif kind == "transfer_status":
+            self.transfer_status.set(message.get("text", "File transfer updated."))
         elif kind == "incoming_call":
             self._handle_incoming_call(message)
         elif kind == "call_accepted":
@@ -1128,15 +1345,24 @@ class ChatApp:
         self.root.after(100, self._drain_messages)
 
     def close(self):
+        self._closed = True
         call = self.active_call
         if call:
-            try:
-                self._wire_send({"type": "hangup", "to": call["peer"]})
-            except OSError:
-                pass
+            if self.send_lock.acquire(timeout=0.1):
+                try:
+                    if self.sock is not None:
+                        protocol.send_control(self.sock, {
+                            "type": "hangup", "to": call["peer"],
+                        })
+                except OSError:
+                    pass
+                finally:
+                    self.send_lock.release()
             process = call.get("process")
             if process is not None and process.poll() is None:
-                self._stop_process(process)
+                threading.Thread(
+                    target=self._stop_process, args=(process,), daemon=True,
+                ).start()
         if self.sock is not None:
             try:
                 self.sock.shutdown(socket.SHUT_RDWR)
@@ -1146,7 +1372,9 @@ class ChatApp:
                 self.sock.close()
             except OSError:
                 pass
+        self.outgoing.put(None)
         self.root.destroy()
+        self.telemetry.save_csv(TELEMETRY_CSV)
 
 
 def main():
